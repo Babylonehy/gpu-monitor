@@ -1,75 +1,113 @@
-import torch
+"""
+GPU 显存监控器
+监控 GPU 空闲状态，空闲时自动占用显存防止被抢占
+
+特点：
+- 监控阶段完全使用 nvidia-smi，不创建 CUDA context，零显存占用
+- 使用子进程占用显存，可完全释放（杀掉子进程即可）
+- 通过记录占用前的进程列表来判断是否有新进程加入
+"""
+
 import time
 import subprocess
 import sys
 import os
 import logging
+import signal
+import multiprocessing
 from datetime import datetime
+
+
+def gpu_occupier_process(gpu_id, target_mb, stop_event, compute_interval):
+    """
+    子进程函数：在指定 GPU 上占用显存并定期执行计算
+    """
+    import torch
+    
+    try:
+        torch.cuda.set_device(gpu_id)
+        target_bytes = target_mb * 1024 * 1024
+        tensor_size = target_bytes // 4
+        
+        dummy_tensor = torch.randn(tensor_size, dtype=torch.float32, device=f'cuda:{gpu_id}')
+        actual_used = torch.cuda.memory_allocated(gpu_id) / (1024 ** 2)
+        print(f"[子进程 PID={os.getpid()}] GPU {gpu_id}: 已占用 {actual_used:.0f} MB", flush=True)
+        
+        last_compute_time = time.time()
+        
+        while not stop_event.is_set():
+            current_time = time.time()
+            if current_time - last_compute_time >= compute_interval:
+                size = 2048
+                a = torch.randn(size, size, device=f'cuda:{gpu_id}')
+                b = torch.randn(size, size, device=f'cuda:{gpu_id}')
+                c = torch.matmul(a, b)
+                torch.cuda.synchronize(gpu_id)
+                del a, b, c
+                last_compute_time = current_time
+                print(f"[子进程 PID={os.getpid()}] GPU {gpu_id}: 执行计算以保持利用率", flush=True)
+            
+            stop_event.wait(timeout=1.0)
+        
+        print(f"[子进程 PID={os.getpid()}] GPU {gpu_id}: 收到停止信号，退出", flush=True)
+        
+    except Exception as e:
+        print(f"[子进程 PID={os.getpid()}] GPU {gpu_id}: 错误 - {e}", flush=True)
+
 
 class VRAMMonitor:
     def __init__(self, idle_threshold_minutes=30, check_interval_seconds=60, 
                  gpu_ids=None, compute_interval_seconds=300, log_file='vram_monitor.log'):
-        """
-        初始化显存监控器
-        :param idle_threshold_minutes: 空闲多少分钟后开始占用显存
-        :param check_interval_seconds: 检查间隔（秒）
-        :param gpu_ids: 要监控的GPU ID列表，None表示监控所有GPU
-        :param compute_interval_seconds: 每隔多少秒执行一次GPU计算以保持利用率
-        :param log_file: 日志文件路径
-        """
-        self.idle_threshold = idle_threshold_minutes * 60  # 转换为秒
+        self.idle_threshold = idle_threshold_minutes * 60
         self.check_interval = check_interval_seconds
         self.compute_interval = compute_interval_seconds
         self.gpu_ids = gpu_ids
         self.num_gpus = self.get_num_gpus()
+        self.main_pid = os.getpid()
         
-        # 设置日志
         self.setup_logging(log_file)
         
-        # 如果未指定GPU ID，则监控所有GPU
         if self.gpu_ids is None:
             self.gpu_ids = list(range(self.num_gpus))
         
-        # 为每个GPU维护独立的状态
         self.idle_start_times = {gpu_id: None for gpu_id in self.gpu_ids}
         self.models_loaded = {gpu_id: False for gpu_id in self.gpu_ids}
-        self.dummy_tensors = {gpu_id: None for gpu_id in self.gpu_ids}
-        self.last_compute_times = {gpu_id: None for gpu_id in self.gpu_ids}
+        
+        # 子进程相关
+        self.occupier_processes = {gpu_id: None for gpu_id in self.gpu_ids}
+        self.stop_events = {gpu_id: None for gpu_id in self.gpu_ids}
+        self.child_pids = {gpu_id: None for gpu_id in self.gpu_ids}
+        
+        # 关键：记录占用前该 GPU 上的进程 PID 集合（不包括我们的进程）
+        self.known_pids_before_occupy = {gpu_id: set() for gpu_id in self.gpu_ids}
         
         self.log_and_print(f"检测到 {self.num_gpus} 张GPU")
         self.log_and_print(f"将监控以下GPU: {self.gpu_ids}")
         self.log_and_print(f"每 {compute_interval_seconds} 秒执行一次GPU计算以保持利用率")
         self.log_and_print(f"日志保存到: {log_file}")
+        self.log_and_print(f"主进程 PID: {self.main_pid}")
+        self.log_and_print("监控模式: 记录占用前进程，检测新进程加入")
     
     def setup_logging(self, log_file):
-        """配置日志系统"""
-        # 创建logger
         self.logger = logging.getLogger('VRAMMonitor')
         self.logger.setLevel(logging.INFO)
-        
-        # 清除已有的handlers
         self.logger.handlers = []
         
-        # 文件handler
         file_handler = logging.FileHandler(log_file, encoding='utf-8')
         file_handler.setLevel(logging.INFO)
         
-        # 控制台handler
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setLevel(logging.INFO)
         
-        # 设置格式
         formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s',
                                      datefmt='%Y-%m-%d %H:%M:%S')
         file_handler.setFormatter(formatter)
         console_handler.setFormatter(formatter)
         
-        # 添加handlers
         self.logger.addHandler(file_handler)
         self.logger.addHandler(console_handler)
     
     def log_and_print(self, message, level='info'):
-        """同时输出到日志和控制台"""
         if level == 'info':
             self.logger.info(message)
         elif level == 'warning':
@@ -78,7 +116,6 @@ class VRAMMonitor:
             self.logger.error(message)
         
     def get_num_gpus(self):
-        """获取GPU数量"""
         try:
             result = subprocess.check_output(
                 ['nvidia-smi', '--query-gpu=count', '--format=csv,noheader'],
@@ -90,10 +127,7 @@ class VRAMMonitor:
             return 0
     
     def get_gpu_processes(self, gpu_id):
-        """
-        获取指定GPU上运行的进程信息
-        返回: 进程列表，每个进程包含 (pid, process_name, used_memory)
-        """
+        """获取指定GPU上运行的进程信息"""
         try:
             result = subprocess.check_output(
                 ['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory',
@@ -114,60 +148,65 @@ class VRAMMonitor:
             
             return processes
         except subprocess.CalledProcessError:
-            # 没有计算进程时会返回非零退出码
             return []
         except Exception as e:
             self.log_and_print(f"获取GPU {gpu_id} 进程信息失败: {e}", 'error')
             return []
     
+    def get_gpu_pids(self, gpu_id):
+        """获取指定GPU上的所有进程PID集合"""
+        processes = self.get_gpu_processes(gpu_id)
+        return {p[0] for p in processes}
     
-    def perform_dummy_computation(self, gpu_id):
+    def has_new_processes(self, gpu_id):
         """
-        在指定GPU上执行一些计算操作以保持GPU利用率
-        执行矩阵乘法等操作
+        检查是否有新进程加入（相对于我们占用时的进程列表）
+        返回: (是否有新进程, 新进程列表)
         """
-        try:
-            if not self.models_loaded[gpu_id] or self.dummy_tensors[gpu_id] is None:
-                return
-            
-            with torch.cuda.device(gpu_id):
-                # 创建两个较小的张量进行计算
-                size = 2048  # 矩阵大小
-                a = torch.randn(size, size, device=f'cuda:{gpu_id}')
-                b = torch.randn(size, size, device=f'cuda:{gpu_id}')
-                
-                # 执行矩阵乘法
-                c = torch.matmul(a, b)
-                
-                # 确保计算完成
-                torch.cuda.synchronize(gpu_id)
-                
-                # 清理临时张量
-                del a, b, c
-                
-            self.last_compute_times[gpu_id] = time.time()
-            self.log_and_print(f"GPU {gpu_id}: 执行计算以保持利用率")
-            
-        except Exception as e:
-            self.log_and_print(f"GPU {gpu_id}: 执行计算失败: {e}", 'error')
+        current_pids = self.get_gpu_pids(gpu_id)
+        known_pids = self.known_pids_before_occupy.get(gpu_id, set())
+        
+        # 排除我们自己的子进程 PID
+        child_pid = self.child_pids.get(gpu_id)
+        if child_pid:
+            current_pids = current_pids - {child_pid}
+        
+        # 计算新增的 PID
+        new_pids = current_pids - known_pids
+        
+        if new_pids:
+            # 获取新进程的详细信息
+            processes = self.get_gpu_processes(gpu_id)
+            new_processes = [p for p in processes if p[0] in new_pids]
+            return True, new_processes
+        
+        return False, []
     
     def has_other_processes(self, gpu_id):
         """
-        判断GPU上是否有其他进程（排除自己的进程）
+        判断GPU上是否有其他进程
+        如果我们正在占用该GPU，则检查是否有新进程加入
+        如果我们没有占用，则检查是否有任何进程
         """
         processes = self.get_gpu_processes(gpu_id)
-        current_pid = os.getpid()
         
-        # 过滤掉自己的进程
-        other_processes = [p for p in processes if p[0] != current_pid]
+        if not processes:
+            return False
         
-        if other_processes:
+        # 如果我们正在占用该 GPU，检查是否有新进程
+        if self.models_loaded[gpu_id]:
+            has_new, new_procs = self.has_new_processes(gpu_id)
+            if has_new:
+                self.log_and_print(f"GPU {gpu_id}: 检测到新进程加入:")
+                for pid, name, mem in new_procs:
+                    self.log_and_print(f"  - PID: {pid}, 进程: {name}, 显存: {mem} MB")
+            return has_new
+        else:
+            # 我们没有占用，检查是否有任何进程
             self.log_and_print(f"GPU {gpu_id}: 检测到其他进程:")
-            for pid, name, mem in other_processes:
+            for pid, name, mem in processes:
                 self.log_and_print(f"  - PID: {pid}, 进程: {name}, 显存: {mem} MB")
             return True
-        
-        return False
     
     def get_gpu_memory_usage(self, gpu_id=None):
         """获取GPU显存使用情况（MB）"""
@@ -180,14 +219,12 @@ class VRAMMonitor:
             lines = result.strip().split('\n')
             
             if gpu_id is not None:
-                # 获取指定GPU的信息
                 if gpu_id < len(lines):
                     used, total = map(int, lines[gpu_id].split(','))
                     return used, total
                 else:
                     return None, None
             else:
-                # 返回所有GPU的信息
                 gpu_info = []
                 for line in lines:
                     used, total = map(int, line.split(','))
@@ -197,83 +234,102 @@ class VRAMMonitor:
             self.log_and_print(f"获取GPU信息失败: {e}", 'error')
             return None
     
-    
-    
     def is_gpu_idle(self, gpu_id, threshold_mb=100):
-        """
-        判断指定GPU是否空闲
-        现在主要基于是否有其他计算进程来判断
-        """
-        # 首先检查是否有其他进程在运行
+        """判断指定GPU是否空闲"""
+        # 检查是否有其他/新进程
         if self.has_other_processes(gpu_id):
             return False
         
-        # 如果没有其他进程，再检查显存占用（作为备用检查）
+        # 检查显存占用
         used, total = self.get_gpu_memory_usage(gpu_id)
         if used is None:
             return False
         
-        # 如果已经加载了模型，需要排除自己占用的显存
-        if self.models_loaded[gpu_id]:
-            try:
-                with torch.cuda.device(gpu_id):
-                    self_usage = torch.cuda.memory_allocated() / (1024 ** 2)
-                actual_used = used - self_usage
-                return actual_used < threshold_mb
-            except:
-                return used < threshold_mb
-        
         return used < threshold_mb
     
-    
     def load_dummy_model(self, gpu_id):
-        """在指定GPU上加载一个占用显存的张量"""
+        """启动子进程来占用指定GPU的显存"""
         try:
-            if not torch.cuda.is_available():
-                self.log_and_print("CUDA不可用", 'error')
-                return False
+            self.log_and_print(f"GPU {gpu_id}: 启动子进程占用显存...")
             
-            if gpu_id >= torch.cuda.device_count():
-                self.log_and_print(f"GPU {gpu_id} 不存在", 'error')
-                return False
+            # 记录当前 GPU 上的进程（在我们占用之前）
+            current_pids = self.get_gpu_pids(gpu_id)
+            self.known_pids_before_occupy[gpu_id] = current_pids
+            self.log_and_print(f"GPU {gpu_id}: 记录占用前的进程: {current_pids}")
             
-            self.log_and_print(f"GPU {gpu_id}: 开始占用显存...")
-            
-            # 获取可用显存
+            # 获取显存信息
             used, total = self.get_gpu_memory_usage(gpu_id)
             if total is None:
                 return False
             
-            # 占用约50%的显存（预留一些空间）
+            # 占用约50%的显存
             target_mb = int(total * 0.5)
-            target_bytes = target_mb * 1024 * 1024
             
-            # 创建大张量占用显存
-            tensor_size = target_bytes // 4  # float32占4字节
-            with torch.cuda.device(gpu_id):
-                self.dummy_tensors[gpu_id] = torch.randn(tensor_size, dtype=torch.float32, device=f'cuda:{gpu_id}')
+            # 创建停止事件
+            self.stop_events[gpu_id] = multiprocessing.Event()
             
-            self.models_loaded[gpu_id] = True
-            self.last_compute_times[gpu_id] = time.time()  # 记录加载时间
-            with torch.cuda.device(gpu_id):
-                actual_used = torch.cuda.memory_allocated() / (1024 ** 2)
-            self.log_and_print(f"GPU {gpu_id}: 显存占用成功，已占用约 {actual_used:.0f} MB")
-            return True
+            # 启动子进程
+            process = multiprocessing.Process(
+                target=gpu_occupier_process,
+                args=(gpu_id, target_mb, self.stop_events[gpu_id], self.compute_interval)
+            )
+            process.start()
+            
+            # 等待子进程启动并获取其 PID
+            time.sleep(3)  # 给一些时间让子进程启动并分配显存
+            
+            if process.is_alive():
+                self.occupier_processes[gpu_id] = process
+                self.child_pids[gpu_id] = process.pid
+                self.models_loaded[gpu_id] = True
+                
+                # 更新已知进程列表（包含我们的子进程创建的所有 GPU 进程）
+                # 等待一下让 nvidia-smi 能看到新进程
+                time.sleep(1)
+                new_pids = self.get_gpu_pids(gpu_id)
+                # 记录所有当前进程为"已知"，这样之后的检测就能正确识别新进程
+                # 但不要把这次占用添加的进程加入 known_pids_before_occupy
+                # known_pids_before_occupy 保持不变，这样我们能在 has_new_processes 中排除自己
+                
+                self.log_and_print(f"GPU {gpu_id}: 子进程启动成功 (PID: {process.pid})")
+                self.log_and_print(f"GPU {gpu_id}: 当前GPU进程: {new_pids}")
+                return True
+            else:
+                self.log_and_print(f"GPU {gpu_id}: 子进程启动失败", 'error')
+                return False
             
         except Exception as e:
-            self.log_and_print(f"GPU {gpu_id}: 加载模型失败: {e}", 'error')
+            self.log_and_print(f"GPU {gpu_id}: 启动子进程失败: {e}", 'error')
             return False
     
-    
     def release_model(self, gpu_id):
-        """释放指定GPU的显存"""
+        """终止子进程，完全释放GPU显存"""
         if self.models_loaded[gpu_id]:
-            self.log_and_print(f"GPU {gpu_id}: 检测到其他程序占用显存，释放资源...")
-            self.dummy_tensors[gpu_id] = None
-            if torch.cuda.is_available():
-                with torch.cuda.device(gpu_id):
-                    torch.cuda.empty_cache()
+            self.log_and_print(f"GPU {gpu_id}: 终止子进程，释放资源...")
+            
+            if self.stop_events[gpu_id]:
+                self.stop_events[gpu_id].set()
+            
+            process = self.occupier_processes.get(gpu_id)
+            if process:
+                try:
+                    process.join(timeout=3)
+                    if process.is_alive():
+                        self.log_and_print(f"GPU {gpu_id}: 子进程未响应，强制终止...")
+                        process.terminate()
+                        process.join(timeout=2)
+                        if process.is_alive():
+                            process.kill()
+                    
+                    self.log_and_print(f"GPU {gpu_id}: 子进程已终止 (PID: {self.child_pids[gpu_id]})")
+                except Exception as e:
+                    self.log_and_print(f"GPU {gpu_id}: 终止子进程时出错: {e}", 'error')
+            
+            self.occupier_processes[gpu_id] = None
+            self.stop_events[gpu_id] = None
+            self.child_pids[gpu_id] = None
             self.models_loaded[gpu_id] = False
+            self.known_pids_before_occupy[gpu_id] = set()
     
     def release_all_models(self):
         """释放所有GPU的显存"""
@@ -290,22 +346,21 @@ class VRAMMonitor:
         try:
             while True:
                 current_time = time.time()
-                any_gpu_occupied = False
                 
                 for gpu_id in self.gpu_ids:
+                    # 检查子进程是否还活着
+                    if self.models_loaded[gpu_id]:
+                        process = self.occupier_processes.get(gpu_id)
+                        if process and not process.is_alive():
+                            self.log_and_print(f"GPU {gpu_id}: 检测到子进程意外退出，重置状态")
+                            self.models_loaded[gpu_id] = False
+                            self.occupier_processes[gpu_id] = None
+                            self.child_pids[gpu_id] = None
+                            self.known_pids_before_occupy[gpu_id] = set()
+                    
                     is_idle = self.is_gpu_idle(gpu_id)
                     
-                    # 如果GPU已被占用，检查是否需要执行计算
-                    if self.models_loaded[gpu_id]:
-                        # 检查距离上次计算的时间
-                        time_since_last_compute = current_time - self.last_compute_times[gpu_id]
-                        
-                        if time_since_last_compute >= self.compute_interval:
-                            # 执行计算以保持GPU利用率
-                            self.perform_dummy_computation(gpu_id)
-                    
                     if not self.models_loaded[gpu_id]:
-                        # 还未占用该GPU显存的状态
                         if is_idle:
                             if self.idle_start_times[gpu_id] is None:
                                 self.idle_start_times[gpu_id] = current_time
@@ -315,28 +370,25 @@ class VRAMMonitor:
                                 remaining = self.idle_threshold - idle_duration
                                 
                                 if idle_duration >= self.idle_threshold:
-                                    # 空闲时间达到阈值，开始占用
                                     if self.load_dummy_model(gpu_id):
                                         self.idle_start_times[gpu_id] = None
-                                        any_gpu_occupied = True
                                 else:
-                                    # 显示倒计时
                                     self.log_and_print(f"GPU {gpu_id}: 空闲中，还需 {remaining/60:.1f} 分钟后占用显存")
                         else:
-                            # GPU被占用，重置计时
                             if self.idle_start_times[gpu_id] is not None:
                                 self.log_and_print(f"GPU {gpu_id}: 检测到显存被占用，重置计时")
                             self.idle_start_times[gpu_id] = None
                     
                     else:
                         # 已经占用该GPU显存的状态
-                        any_gpu_occupied = True
-                        if not is_idle:
-                            # 检测到其他程序占用显存，释放该GPU
+                        # 只有当有新进程加入时才释放
+                        has_new, new_procs = self.has_new_processes(gpu_id)
+                        if has_new:
+                            self.log_and_print(f"GPU {gpu_id}: 有新进程需要使用GPU，释放资源让出...")
                             self.release_model(gpu_id)
                         else:
                             used, total = self.get_gpu_memory_usage(gpu_id)
-                            self.log_and_print(f"GPU {gpu_id}: 显存占用中: {used}/{total} MB")
+                            self.log_and_print(f"GPU {gpu_id}: 显存占用中: {used}/{total} MB (子进程 PID: {self.child_pids[gpu_id]})")
                 
                 time.sleep(self.check_interval)
                 
@@ -346,20 +398,15 @@ class VRAMMonitor:
             self.log_and_print("程序退出")
             sys.exit(0)
 
+
 if __name__ == "__main__":
-    # 可以修改这些参数
-    # idle_threshold_minutes: 空闲多少分钟后开始占用
-    # check_interval_seconds: 多少秒检查一次
-    # gpu_ids: 要监控的GPU列表，None表示监控所有GPU
-    #          例如: gpu_ids=[0, 1] 只监控GPU 0和1
-    #          例如: gpu_ids=None 监控所有GPU
-    # compute_interval_seconds: 每隔多少秒执行一次GPU计算以保持利用率
-    # log_file: 日志文件路径
+    multiprocessing.set_start_method('spawn', force=True)
+    
     monitor = VRAMMonitor(
         idle_threshold_minutes=1, 
         check_interval_seconds=60,
-        gpu_ids=None,  # 监控所有GPU，也可以指定如 [0, 1, 2]
-        compute_interval_seconds=300,  # 每5分钟执行一次计算
-        log_file='vram_monitor.log'  # 日志文件路径
+        gpu_ids=None,
+        compute_interval_seconds=300,
+        log_file='vram_monitor.log'
     )
     monitor.run()
