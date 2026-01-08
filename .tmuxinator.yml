@@ -1,0 +1,13 @@
+# GPU Monitor Tmuxinator 配置
+# 使用方法: tmuxinator start -p .tmuxinator.yml
+# 或者: ./start.sh
+
+name: gpu-monitor
+root: /workspace/lixiang/gpu-monitor
+
+windows:
+  - monitor:
+      layout: even-horizontal
+      panes:
+        - source .venv/bin/activate && python main.py
+        - watch -n 1 nvidia-smi
